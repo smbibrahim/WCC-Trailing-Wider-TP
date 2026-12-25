@@ -11,7 +11,7 @@ The Pine strategy sends the following prefixes. This service forwards only entry
 - `WCC_CLOSE_LONG|/close {{SYMBOL}}`
 - `WCC_CLOSE_SHORT|/close {{SYMBOL}}`
 
-TradingView webhook JSON must include `ticker`, `message`, and (for entry events) `price`. Standard order-fill fields such as `time` and `order_id` are retained in the event identity. With `FORWARD_CLOSE_EVENTS=false` (default), close events are validated and stored with status `ignored` for audit/deduplication; they are acknowledged with HTTP 200 but are never sent to Telegram. Set this variable to `true` only to restore Pine close forwarding. LONG and SHORT entry events continue through the persistent Telegram outbox.
+TradingView webhook JSON must include `ticker`, `message`, and (for entry events) `price`. Standard order-fill fields such as `time` and `order_id` are retained in the event identity. Any message containing `/close` is blacklisted immediately, stored with status `ignored` when the ticker is valid, and acknowledged with HTTP 200 without Telegram delivery. LONG and SHORT entry events are validated locally, persisted to the SQLite outbox, and acknowledged immediately with HTTP 202. Binance exchangeInfo lookup, tick rounding, and message rendering happen in the background delivery worker, so TradingView does not wait for that network request.
 
 The relay substitutes `{entry}`, `{tp}`, `{sl}`, `{leverage}`, and `{margin}` in the supplied entry template. Pine encodes line breaks as `~`; the relay restores them. Binance USD-M Futures exchange information supplies the symbol tick size. Entry, TP and SL use direction-aware Decimal rounding.
 
@@ -22,7 +22,6 @@ Set these Render environment variables:
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
 - `DATABASE_PATH=/var/data/wcc_relay.sqlite3`
-- `FORWARD_CLOSE_EVENTS=false` (default; keep false for Cornix-managed trailing exits)
 
 The Render blueprint mounts a persistent disk at `/var/data`. Keep one Gunicorn worker: the SQLite outbox and in-process worker are designed for a single service instance.
 
