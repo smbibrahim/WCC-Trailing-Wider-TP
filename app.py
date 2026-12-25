@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 import time
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
@@ -26,11 +27,15 @@ _exchange_lock = threading.Lock()
 STOP = threading.Event()
 
 
+@contextmanager
 def db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -50,6 +55,8 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_status_created ON events(status, created_at)")
+        # Recover events interrupted while being delivered before a process restart.
+        conn.execute("UPDATE events SET status='retry', updated_at=? WHERE status='sending'", (time.time(),))
 
 
 def normalize_symbol(ticker):
