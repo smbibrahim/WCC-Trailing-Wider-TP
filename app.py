@@ -107,30 +107,18 @@ def price_to_tick(value, tick, rounding=ROUND_HALF_UP):
     return format(result.quantize(tick), "f")
 
 
-def decode(payload):
+def validate_entry_payload(payload):
+    """Validate entry fields without network calls so TradingView gets a fast ACK."""
     ticker = payload.get("ticker")
     message = payload.get("message")
     if not isinstance(ticker, str) or not TICKER_RE.fullmatch(ticker):
         raise ValueError("invalid ticker")
     if not isinstance(message, str) or len(message) > 12000:
         raise ValueError("invalid message")
+
     parts = message.split("|", 6)
-    kind = parts[0]
-
-    if kind in ("WCC_CLOSE_LONG", "WCC_CLOSE_SHORT"):
-        if len(parts) != 2:
-            raise ValueError("invalid close event")
-        command = parts[1].replace("~", "\n").strip().split()
-        if len(command) != 2 or command[0] != "/close":
-            raise ValueError("expected symbol-scoped /close command")
-        requested = command[1]
-        expected = cornix_symbol(ticker)
-        if requested != "{{SYMBOL}}" and requested.replace("/", "") != normalize_symbol(ticker):
-            raise ValueError("close symbol does not match webhook ticker")
-        return kind, "/close " + expected
-
-    if kind not in ("WCC_LONG", "WCC_SHORT") or len(parts) != 7:
-        raise ValueError("unsupported or malformed WCC event")
+    if len(parts) != 7 or parts[0] not in ("WCC_LONG", "WCC_SHORT"):
+        raise ValueError("unsupported or malformed WCC entry")
 
     try:
         _, tp_pct, sl_pct, leverage, margin, multiplier, template = parts
@@ -144,6 +132,21 @@ def decode(payload):
         raise ValueError("invalid price, TP or SL percentage")
     if not 1 <= leverage <= 20 or margin not in ("Isolated", "Cross"):
         raise ValueError("invalid leverage or margin mode")
+    return parts[0]
+
+
+def decode(payload):
+    kind = validate_entry_payload(payload)
+    ticker = payload["ticker"]
+    parts = payload["message"].split("|", 6)
+
+    try:
+        _, tp_pct, sl_pct, leverage, margin, multiplier, template = parts
+        price = Decimal(str(payload["price"])) * Decimal(multiplier)
+        tp_pct, sl_pct = Decimal(tp_pct), Decimal(sl_pct)
+        leverage = int(leverage)
+    except (KeyError, ValueError, TypeError, InvalidOperation) as exc:
+        raise ValueError("invalid entry parameters") from exc
 
     direction = Decimal("1") if kind == "WCC_LONG" else Decimal("-1")
     rule = binance_rules(ticker)
@@ -228,7 +231,19 @@ def process_one():
             (time.time(), row["event_id"]),
         )
     try:
-        telegram_send(row["telegram_text"])
+        message = row["telegram_text"]
+        if not message:
+            payload = json.loads(row["payload"])
+            decoded_kind, message = decode(payload)
+            if decoded_kind != row["kind"]:
+                raise ValueError("queued event kind does not match its payload")
+            with DB_LOCK, db() as conn:
+                conn.execute(
+                    "UPDATE events SET telegram_text=?, updated_at=? WHERE event_id=?",
+                    (message, time.time(), row["event_id"]),
+                )
+
+        telegram_send(message)
         with DB_LOCK, db() as conn:
             conn.execute(
                 "UPDATE events SET status='sent', updated_at=?, last_error=NULL WHERE event_id=?",
@@ -277,25 +292,37 @@ def webhook():
         payload = request.get_json(silent=False)
         if not isinstance(payload, dict):
             raise ValueError("JSON object required")
-        kind, rendered = decode(payload)
 
-        # Cornix manages exits using its own trailing-stop configuration for this
-        # service. Validate and persist Pine close events, but never forward /close
-        # commands to Telegram, which would cancel/market-close Cornix positions.
-        if kind in ("WCC_CLOSE_LONG", "WCC_CLOSE_SHORT"):
-            forward_closes = os.getenv("FORWARD_CLOSE_EVENTS", "false").strip().lower() in ("1", "true", "yes", "on")
-            if not forward_closes:
+        message = payload.get("message")
+        # Simple blacklist: any /close command is acknowledged and discarded.
+        # It must never reach Telegram because Cornix manages the trailing exit.
+        if isinstance(message, str) and "/close" in message.lower():
+            ticker = payload.get("ticker")
+            kind = message.split("|", 1)[0][:80] or "CLOSE_BLOCKED"
+            inserted = False
+            event_id = None
+            if isinstance(ticker, str) and TICKER_RE.fullmatch(ticker):
                 event_id, inserted = record_ignored_close(payload, kind)
-                log.info(
-                    "Close event received and suppressed: ticker=%s kind=%s event=%s duplicate=%s",
-                    payload["ticker"], kind, event_id[:12], not inserted,
-                )
-                return jsonify(
-                    ok=True, ignored=True, forwarded=False,
-                    duplicate=not inserted, event_id=event_id[:12],
-                ), 200
+            log.info(
+                "Close command blacklisted: ticker=%s kind=%s duplicate=%s",
+                ticker if isinstance(ticker, str) else "unknown",
+                kind,
+                not inserted,
+            )
+            return jsonify(
+                ok=True, ignored=True, forwarded=False,
+                duplicate=not inserted,
+                event_id=event_id[:12] if event_id else None,
+            ), 200
 
-        event_id, inserted = enqueue(payload, kind, rendered)
+        # Validate locally, persist the raw event, and ACK immediately.
+        # Binance exchangeInfo lookup and message rendering happen in the worker.
+        kind = validate_entry_payload(payload)
+        event_id, inserted = enqueue(payload, kind, "")
+        log.info(
+            "Entry webhook accepted: ticker=%s kind=%s event=%s duplicate=%s",
+            payload["ticker"], kind, event_id[:12], not inserted,
+        )
         return jsonify(ok=True, queued=inserted, duplicate=not inserted, event_id=event_id[:12]), 202 if inserted else 200
     except (ValueError, KeyError, TypeError, InvalidOperation, requests.RequestException):
         log.exception("Rejected webhook")
