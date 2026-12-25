@@ -107,6 +107,29 @@ def price_to_tick(value, tick, rounding=ROUND_HALF_UP):
     return format(result.quantize(tick), "f")
 
 
+def validate_close_payload(payload):
+    """Validate a symbol-scoped Pine close event and render Cornix's close command."""
+    ticker = payload.get("ticker")
+    message = payload.get("message")
+    if not isinstance(ticker, str) or not TICKER_RE.fullmatch(ticker):
+        raise ValueError("invalid ticker")
+    if not isinstance(message, str) or len(message) > 12000:
+        raise ValueError("invalid close message")
+
+    parts = message.replace("~", "\\n").strip().split("|", 1)
+    if len(parts) != 2 or parts[0] not in ("WCC_CLOSE_LONG", "WCC_CLOSE_SHORT"):
+        raise ValueError("unsupported or malformed WCC close")
+    command = parts[1].strip().split()
+    if len(command) != 2 or command[0].lower() != "/close":
+        raise ValueError("expected symbol-scoped /close command")
+
+    requested = command[1]
+    expected = cornix_symbol(ticker)
+    if requested != "{{SYMBOL}}" and requested.replace("/", "").upper() != normalize_symbol(ticker).upper():
+        raise ValueError("close symbol does not match webhook ticker")
+    return parts[0], "/close " + expected
+
+
 def validate_entry_payload(payload):
     """Validate entry fields without network calls so TradingView gets a fast ACK."""
     ticker = payload.get("ticker")
@@ -294,28 +317,21 @@ def webhook():
             raise ValueError("JSON object required")
 
         message = payload.get("message")
-        # Simple blacklist: any /close command is acknowledged and discarded.
-        # It must never reach Telegram because Cornix manages the trailing exit.
         if isinstance(message, str) and "/close" in message.lower():
-            ticker = payload.get("ticker")
-            kind = message.split("|", 1)[0][:80] or "CLOSE_BLOCKED"
-            inserted = False
-            event_id = None
-            if isinstance(ticker, str) and TICKER_RE.fullmatch(ticker):
-                event_id, inserted = record_ignored_close(payload, kind)
+            # Forward only validated WCC close events. Keep the direction in the
+            # event kind for audit, and normalize the symbol for Cornix.
+            kind, rendered = validate_close_payload(payload)
+            event_id, inserted = enqueue(payload, kind, rendered)
             log.info(
-                "Close command blacklisted: ticker=%s kind=%s duplicate=%s",
-                ticker if isinstance(ticker, str) else "unknown",
-                kind,
-                not inserted,
+                "Close webhook accepted for Telegram delivery: ticker=%s kind=%s event=%s duplicate=%s",
+                payload["ticker"], kind, event_id[:12], not inserted,
             )
             return jsonify(
-                ok=True, ignored=True, forwarded=False,
-                duplicate=not inserted,
-                event_id=event_id[:12] if event_id else None,
-            ), 200
+                ok=True, queued=inserted, forwarded=True,
+                duplicate=not inserted, event_id=event_id[:12],
+            ), 202 if inserted else 200
 
-        # Validate locally, persist the raw event, and ACK immediately.
+        # Validate locally, persist the raw entry, and ACK immediately.
         # Binance exchangeInfo lookup and message rendering happen in the worker.
         kind = validate_entry_payload(payload)
         event_id, inserted = enqueue(payload, kind, "")
