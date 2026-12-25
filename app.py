@@ -186,6 +186,20 @@ def enqueue(payload, kind, message):
         )
         return event_id, cur.rowcount == 1
 
+def record_ignored_close(payload, kind):
+    """Persist a validated exit event for audit/deduplication without Telegram delivery."""
+    event_id = event_identity(payload)
+    now = time.time()
+    with DB_LOCK, db() as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO events
+               (event_id,ticker,kind,telegram_text,payload,status,created_at,updated_at)
+               VALUES (?,?,?,'',?,'ignored',?,?)""",
+            (event_id, payload["ticker"], kind,
+             json.dumps(payload, separators=(",", ":"), ensure_ascii=False), now, now),
+        )
+        return event_id, cur.rowcount == 1
+
 
 def telegram_send(message):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -264,6 +278,21 @@ def webhook():
         if not isinstance(payload, dict):
             raise ValueError("JSON object required")
         kind, rendered = decode(payload)
+
+        # Cornix manages exits using its own trailing-stop configuration for this
+        # service. Validate and persist Pine close events, but never forward /close
+        # commands to Telegram, which would cancel/market-close Cornix positions.
+        if kind in ("WCC_CLOSE_LONG", "WCC_CLOSE_SHORT"):
+            event_id, inserted = record_ignored_close(payload, kind)
+            log.info(
+                "Close event received and suppressed: ticker=%s kind=%s event=%s duplicate=%s",
+                payload["ticker"], kind, event_id[:12], not inserted,
+            )
+            return jsonify(
+                ok=True, ignored=True, forwarded=False,
+                duplicate=not inserted, event_id=event_id[:12],
+            ), 200
+
         event_id, inserted = enqueue(payload, kind, rendered)
         return jsonify(ok=True, queued=inserted, duplicate=not inserted, event_id=event_id[:12]), 202 if inserted else 200
     except (ValueError, KeyError, TypeError, InvalidOperation, requests.RequestException):
