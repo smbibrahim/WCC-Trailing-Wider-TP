@@ -283,15 +283,17 @@ def webhook():
         # service. Validate and persist Pine close events, but never forward /close
         # commands to Telegram, which would cancel/market-close Cornix positions.
         if kind in ("WCC_CLOSE_LONG", "WCC_CLOSE_SHORT"):
-            event_id, inserted = record_ignored_close(payload, kind)
-            log.info(
-                "Close event received and suppressed: ticker=%s kind=%s event=%s duplicate=%s",
-                payload["ticker"], kind, event_id[:12], not inserted,
-            )
-            return jsonify(
-                ok=True, ignored=True, forwarded=False,
-                duplicate=not inserted, event_id=event_id[:12],
-            ), 200
+            forward_closes = os.getenv("FORWARD_CLOSE_EVENTS", "false").strip().lower() in ("1", "true", "yes", "on")
+            if not forward_closes:
+                event_id, inserted = record_ignored_close(payload, kind)
+                log.info(
+                    "Close event received and suppressed: ticker=%s kind=%s event=%s duplicate=%s",
+                    payload["ticker"], kind, event_id[:12], not inserted,
+                )
+                return jsonify(
+                    ok=True, ignored=True, forwarded=False,
+                    duplicate=not inserted, event_id=event_id[:12],
+                ), 200
 
         event_id, inserted = enqueue(payload, kind, rendered)
         return jsonify(ok=True, queued=inserted, duplicate=not inserted, event_id=event_id[:12]), 202 if inserted else 200
