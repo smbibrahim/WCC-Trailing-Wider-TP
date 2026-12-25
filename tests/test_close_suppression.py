@@ -3,7 +3,6 @@ from unittest.mock import patch
 
 
 def test_close_events_are_persisted_but_never_forwarded(tmp_path, monkeypatch):
-    monkeypatch.delenv("FORWARD_CLOSE_EVENTS", raising=False)
     monkeypatch.setattr(relay, "DB_PATH", str(tmp_path / "events.sqlite3"))
     relay.init_db()
 
@@ -38,11 +37,25 @@ def test_close_events_are_persisted_but_never_forwarded(tmp_path, monkeypatch):
     assert rows[0]["telegram_text"] == ""
 
 
-def test_entries_continue_to_use_the_telegram_outbox(monkeypatch):
-    payload = {"ticker": "ICPUSDT.P", "price": "10", "message": "entry"}
-    monkeypatch.setattr(relay, "decode", lambda data: ("WCC_LONG", "formatted entry"))
-    monkeypatch.setattr(relay, "enqueue", lambda data, kind, message: ("entry-id", True))
+def test_entries_are_queued_without_waiting_for_binance(monkeypatch):
+    payload = {
+        "ticker": "ICPUSDT.P",
+        "price": "10",
+        "message": "WCC_LONG|50|30|10|Isolated|0.9999|entry template",
+    }
+    monkeypatch.setattr(relay, "validate_entry_payload", lambda data: "WCC_LONG")
+    monkeypatch.setattr(
+        relay,
+        "decode",
+        lambda data: (_ for _ in ()).throw(AssertionError("decode must run in worker")),
+    )
 
+    def fake_enqueue(data, kind, message):
+        assert kind == "WCC_LONG"
+        assert message == ""
+        return "entry-id", True
+
+    monkeypatch.setattr(relay, "enqueue", fake_enqueue)
     response = relay.app.test_client().post("/webhook", json=payload)
 
     assert response.status_code == 202
@@ -50,15 +63,25 @@ def test_entries_continue_to_use_the_telegram_outbox(monkeypatch):
     assert response.get_json()["duplicate"] is False
 
 
-def test_close_forwarding_can_be_explicitly_reenabled(monkeypatch):
-    monkeypatch.setenv("FORWARD_CLOSE_EVENTS", "true")
-    monkeypatch.setattr(relay, "decode", lambda data: ("WCC_CLOSE_LONG", "/close ICP/USDT"))
-    monkeypatch.setattr(relay, "enqueue", lambda data, kind, message: ("close-id", True))
+def test_any_close_command_is_blacklisted_before_entry_validation(monkeypatch):
+    payload = {
+        "ticker": "ICNTUSDT.P",
+        "time": "2026-12-25T14:00:00Z",
+        "order_id": "close-test",
+        "message": "OTHER_PREFIX|/close ICNT/USDT",
+    }
 
-    response = relay.app.test_client().post(
-        "/webhook",
-        json={"ticker": "ICPUSDT.P", "message": "ignored by mocked decoder"},
+    def unexpected_validation(_payload):
+        raise AssertionError("close blacklist must run before entry validation")
+
+    monkeypatch.setattr(relay, "validate_entry_payload", unexpected_validation)
+    monkeypatch.setattr(
+        relay, "record_ignored_close", lambda data, kind: ("close-id", True)
     )
+    with patch.object(relay, "telegram_send") as telegram_send:
+        response = relay.app.test_client().post("/webhook", json=payload)
 
-    assert response.status_code == 202
-    assert response.get_json()["queued"] is True
+    assert response.status_code == 200
+    assert response.get_json()["ignored"] is True
+    assert response.get_json()["forwarded"] is False
+    telegram_send.assert_not_called()
