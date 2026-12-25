@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 
 def test_close_events_are_persisted_but_never_forwarded(tmp_path, monkeypatch):
+    monkeypatch.delenv("FORWARD_CLOSE_EVENTS", raising=False)
     monkeypatch.setattr(relay, "DB_PATH", str(tmp_path / "events.sqlite3"))
     relay.init_db()
 
@@ -37,7 +38,7 @@ def test_close_events_are_persisted_but_never_forwarded(tmp_path, monkeypatch):
     assert rows[0]["telegram_text"] == ""
 
 
-def test_entry_events_still_use_the_telegram_outbox(monkeypatch):
+def test_entries_continue_to_use_the_telegram_outbox(monkeypatch):
     payload = {"ticker": "ICPUSDT.P", "price": "10", "message": "entry"}
     monkeypatch.setattr(relay, "decode", lambda data: ("WCC_LONG", "formatted entry"))
     monkeypatch.setattr(relay, "enqueue", lambda data, kind, message: ("entry-id", True))
@@ -47,3 +48,17 @@ def test_entry_events_still_use_the_telegram_outbox(monkeypatch):
     assert response.status_code == 202
     assert response.get_json()["queued"] is True
     assert response.get_json()["duplicate"] is False
+
+
+def test_close_forwarding_can_be_explicitly_reenabled(monkeypatch):
+    monkeypatch.setenv("FORWARD_CLOSE_EVENTS", "true")
+    monkeypatch.setattr(relay, "decode", lambda data: ("WCC_CLOSE_LONG", "/close ICP/USDT"))
+    monkeypatch.setattr(relay, "enqueue", lambda data, kind, message: ("close-id", True))
+
+    response = relay.app.test_client().post(
+        "/webhook",
+        json={"ticker": "ICPUSDT.P", "message": "ignored by mocked decoder"},
+    )
+
+    assert response.status_code == 202
+    assert response.get_json()["queued"] is True
