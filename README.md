@@ -27,7 +27,7 @@ The relay emits structured `EXEC_LATENCY` JSON log records correlated by `event_
 - `telegram_send_started` — Telegram API request begins.
 - `telegram_accepted` — T4, Telegram Bot API accepted the message and returned a message ID.
 
-For a true TradingView-to-Render measurement, include a root-level JSON field `"tv_event_time":"{{timenow}}"` in the TradingView webhook payload. The relay will then calculate `tv_to_render_ms` and `tv_to_telegram_accepted_ms`. A legacy `time` field is retained as context but is not used for those latency calculations because it may be the chart bar time rather than the alert-fire time.
+For a true TradingView-to-Render measurement, include a root-level JSON field `"tv_event_time":"{{timenow}}"` in the TradingView webhook payload. The relay will then calculate `tv_to_render_ms` and `tv_to_telegram_accepted_ms`. A legacy `time` field is retained as context but is not used for those latency calculations because it may be the chart bar time rather than the alert-fire time. Keep the rest of the existing webhook fields and message template unchanged; add only this timestamp field at the top level.
 
 The measurements stop at Telegram API acceptance. They do not prove that Telegram clients or Cornix received/processed the message, and they do not measure the exchange fill. Cornix receipt and exchange execution require timestamps from those systems or actual order/fill records.
 
