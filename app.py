@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import time
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
@@ -59,6 +60,18 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_status_created ON events(status, created_at)")
+        # Add trace columns safely to existing persistent databases.
+        existing_columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+        trace_columns = {
+            "tv_event_time": "TEXT",
+            "received_at": "REAL",
+            "worker_started_at": "REAL",
+            "telegram_accepted_at": "REAL",
+            "telegram_message_id": "TEXT",
+        }
+        for column, sql_type in trace_columns.items():
+            if column not in existing_columns:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {column} {sql_type}")
         # Recover events interrupted while being delivered before a process restart.
         conn.execute("UPDATE events SET status='retry', updated_at=? WHERE status='sending'", (time.time(),))
 
@@ -199,18 +212,102 @@ def event_identity(payload):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def enqueue(payload, kind, message):
+def tv_event_time_details(payload):
+    """Read an alert-fire timestamp when the TradingView payload supplies one."""
+    for key in ("tv_event_time", "timenow", "time"):
+        value = payload.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        raw = str(value).strip()[:100]
+        if not raw:
+            continue
+        epoch = None
+        try:
+            numeric = float(raw)
+            if math.isfinite(numeric):
+                epoch = numeric / 1000.0 if abs(numeric) >= 1e11 else numeric
+        except (TypeError, ValueError):
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                epoch = parsed.timestamp()
+            except (TypeError, ValueError, OverflowError):
+                epoch = None
+        return key, raw, epoch
+    return None, None, None
+
+
+def _utc_iso(epoch):
+    if epoch is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def log_latency(stage, payload, event_id, **marks):
+    """Emit one structured, correlation-friendly execution latency record."""
+    stage_at = marks.get("stage_at", time.time())
+    tv_source, tv_raw, tv_epoch = tv_event_time_details(payload)
+    message = payload.get("message")
+    record = {
+        "trace": "WCC_EXECUTION_LATENCY",
+        "stage": stage,
+        "event_id": event_id[:16],
+        "ticker": payload.get("ticker"),
+        "kind": message.split("|", 1)[0] if isinstance(message, str) else None,
+        "order_id": str(payload.get("order_id", ""))[:120] or None,
+        "tv_event_time_source": tv_source,
+        "tv_event_time": tv_raw,
+        "stage_at_utc": _utc_iso(stage_at),
+    }
+    for key, value in marks.items():
+        if key == "stage_at":
+            continue
+        if key.endswith("_at"):
+            record[key + "_utc"] = _utc_iso(value)
+        else:
+            record[key] = value
+
+    received_at = marks.get("received_at")
+    enqueued_at = marks.get("enqueued_at")
+    worker_started_at = marks.get("worker_started_at")
+    send_started_at = marks.get("telegram_send_started_at")
+    accepted_at = marks.get("telegram_accepted_at")
+    if tv_epoch is not None and tv_source in ("tv_event_time", "timenow") and received_at is not None:
+        record["tv_to_render_ms"] = round((received_at - tv_epoch) * 1000, 2)
+    if received_at is not None and enqueued_at is not None:
+        record["render_to_queue_ms"] = round((enqueued_at - received_at) * 1000, 2)
+    if enqueued_at is not None and worker_started_at is not None:
+        record["queue_wait_ms"] = round((worker_started_at - enqueued_at) * 1000, 2)
+    if worker_started_at is not None and send_started_at is not None:
+        record["worker_prepare_ms"] = round((send_started_at - worker_started_at) * 1000, 2)
+    if send_started_at is not None and accepted_at is not None:
+        record["telegram_api_ms"] = round((accepted_at - send_started_at) * 1000, 2)
+    if received_at is not None and accepted_at is not None:
+        record["render_to_telegram_accepted_ms"] = round((accepted_at - received_at) * 1000, 2)
+    if tv_epoch is not None and tv_source in ("tv_event_time", "timenow") and accepted_at is not None:
+        record["tv_to_telegram_accepted_ms"] = round((accepted_at - tv_epoch) * 1000, 2)
+
+    log.info("EXEC_LATENCY %s", json.dumps(record, sort_keys=True, ensure_ascii=False))
+
+
+def enqueue(payload, kind, message, received_at=None):
     event_id = event_identity(payload)
     now = time.time()
+    tv_source, tv_raw, _ = tv_event_time_details(payload)
     with DB_LOCK, db() as conn:
         cur = conn.execute(
             """INSERT OR IGNORE INTO events
-               (event_id,ticker,kind,telegram_text,payload,status,created_at,updated_at)
-               VALUES (?,?,?,?,?,'queued',?,?)""",
+               (event_id,ticker,kind,telegram_text,payload,status,created_at,updated_at,tv_event_time,received_at)
+               VALUES (?,?,?,?,?,'queued',?,?,?,?)""",
             (event_id, payload["ticker"], kind, message,
-             json.dumps(payload, separators=(",", ":"), ensure_ascii=False), now, now),
+             json.dumps(payload, separators=(",", ":"), ensure_ascii=False),
+             now, now, tv_raw if tv_source else None, received_at if received_at is not None else now),
         )
-        return event_id, cur.rowcount == 1
+        return event_id, cur.rowcount == 1, now
 
 def record_ignored_close(payload, kind):
     """Persist a validated exit event for audit/deduplication without Telegram delivery."""
@@ -249,14 +346,21 @@ def process_one():
         ).fetchone()
         if row is None:
             return False
+        worker_started_at = time.time()
         conn.execute(
-            "UPDATE events SET status='sending', attempts=attempts+1, updated_at=? WHERE event_id=?",
-            (time.time(), row["event_id"]),
+            "UPDATE events SET status='sending', attempts=attempts+1, updated_at=?, worker_started_at=? WHERE event_id=?",
+            (worker_started_at, worker_started_at, row["event_id"]),
         )
+    payload = json.loads(row["payload"])
+    attempt = row["attempts"] + 1
+    log_latency(
+        "worker_started", payload, row["event_id"],
+        received_at=row["received_at"], enqueued_at=row["created_at"],
+        worker_started_at=worker_started_at, attempt=attempt,
+    )
     try:
         message = row["telegram_text"]
         if not message:
-            payload = json.loads(row["payload"])
             decoded_kind, message = decode(payload)
             if decoded_kind != row["kind"]:
                 raise ValueError("queued event kind does not match its payload")
@@ -266,21 +370,46 @@ def process_one():
                     (message, time.time(), row["event_id"]),
                 )
 
-        telegram_send(message)
+        telegram_send_started_at = time.time()
+        log_latency(
+            "telegram_send_started", payload, row["event_id"],
+            received_at=row["received_at"], enqueued_at=row["created_at"],
+            worker_started_at=worker_started_at,
+            telegram_send_started_at=telegram_send_started_at, attempt=attempt,
+        )
+        telegram_message_id = telegram_send(message)
+        telegram_accepted_at = time.time()
         with DB_LOCK, db() as conn:
             conn.execute(
-                "UPDATE events SET status='sent', updated_at=?, last_error=NULL WHERE event_id=?",
-                (time.time(), row["event_id"]),
+                """UPDATE events
+                   SET status='sent', updated_at=?, last_error=NULL,
+                       telegram_accepted_at=?, telegram_message_id=?
+                   WHERE event_id=?""",
+                (telegram_accepted_at, telegram_accepted_at, str(telegram_message_id), row["event_id"]),
             )
+        log_latency(
+            "telegram_accepted", payload, row["event_id"],
+            received_at=row["received_at"], enqueued_at=row["created_at"],
+            worker_started_at=worker_started_at,
+            telegram_send_started_at=telegram_send_started_at,
+            telegram_accepted_at=telegram_accepted_at,
+            telegram_message_id=telegram_message_id, attempt=attempt,
+        )
         log.info("Delivered %s %s event=%s", row["ticker"], row["kind"], row["event_id"][:12])
     except Exception as exc:
-        attempts = row["attempts"] + 1
+        attempts = attempt
         status = "failed" if attempts >= 5 else "retry"
         with DB_LOCK, db() as conn:
             conn.execute(
                 "UPDATE events SET status=?, updated_at=?, last_error=? WHERE event_id=?",
                 (status, time.time(), str(exc)[:500], row["event_id"]),
             )
+        log_latency(
+            "telegram_delivery_failed", payload, row["event_id"],
+            received_at=row["received_at"], enqueued_at=row["created_at"],
+            worker_started_at=worker_started_at, attempt=attempt,
+            error_type=type(exc).__name__, retry_status=status,
+        )
         log.exception("Telegram delivery failed; event=%s status=%s", row["event_id"][:12], status)
     return True
 
@@ -311,17 +440,27 @@ def health():
 
 @app.post("/webhook")
 def webhook():
+    received_at = time.time()
     try:
         payload = request.get_json(silent=False)
         if not isinstance(payload, dict):
             raise ValueError("JSON object required")
 
+        event_id = event_identity(payload)
+        log_latency("render_received", payload, event_id, stage_at=received_at, received_at=received_at)
+
         message = payload.get("message")
         if isinstance(message, str) and "/close" in message.lower():
-            # Forward only validated WCC close events. Keep the direction in the
-            # event kind for audit, and normalize the symbol for Cornix.
+            # Forward only validated WCC close events. Cornix /close is symbol-wide.
             kind, rendered = validate_close_payload(payload)
-            event_id, inserted = enqueue(payload, kind, rendered)
+            event_id, inserted, enqueued_at = enqueue(payload, kind, rendered, received_at)
+            if inserted:
+                log_latency(
+                    "outbox_queued", payload, event_id, stage_at=enqueued_at,
+                    received_at=received_at, enqueued_at=enqueued_at,
+                )
+            else:
+                log_latency("duplicate_webhook", payload, event_id, received_at=received_at)
             log.info(
                 "Close webhook accepted for Telegram delivery: ticker=%s kind=%s event=%s duplicate=%s",
                 payload["ticker"], kind, event_id[:12], not inserted,
@@ -334,7 +473,14 @@ def webhook():
         # Validate locally, persist the raw entry, and ACK immediately.
         # Binance exchangeInfo lookup and message rendering happen in the worker.
         kind = validate_entry_payload(payload)
-        event_id, inserted = enqueue(payload, kind, "")
+        event_id, inserted, enqueued_at = enqueue(payload, kind, "", received_at)
+        if inserted:
+            log_latency(
+                "outbox_queued", payload, event_id, stage_at=enqueued_at,
+                received_at=received_at, enqueued_at=enqueued_at,
+            )
+        else:
+            log_latency("duplicate_webhook", payload, event_id, received_at=received_at)
         log.info(
             "Entry webhook accepted: ticker=%s kind=%s event=%s duplicate=%s",
             payload["ticker"], kind, event_id[:12], not inserted,
